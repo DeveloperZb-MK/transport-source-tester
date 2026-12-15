@@ -209,6 +209,10 @@ class MainActivity : Activity() {
                         renderResults()
                         refreshCheckpoints()
                     }
+                    override fun onProviderEnabled(provider: String) {}
+                    override fun onProviderDisabled(provider: String) {}
+                    @Suppress("DEPRECATION")
+                    override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
                 }
                 updateListeners.add(listener)
                 try {
