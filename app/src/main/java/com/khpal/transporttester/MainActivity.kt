@@ -16,10 +16,11 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import com.google.android.gms.location.CurrentLocationRequest
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
-import com.google.android.gms.tasks.CancellationTokenSource
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -41,12 +42,12 @@ class MainActivity : Activity() {
     private val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
     private val nativeCancellations = mutableListOf<CancellationSignal>()
     private val updateListeners = mutableListOf<LocationListener>()
-    private var fusedCancellation: CancellationTokenSource? = null
     private var runId = 0
     private var startedAt = 0L
     private var consumerObserved = false
     private var frameworkObserved = false
     private var fusedObserved = false
+    private var fusedUpdateCallback: LocationCallback? = null
     private var consumerDetails = "Not selected."
     private var frameworkDetails = "Not selected."
     private var fusedDetails = "Not selected."
@@ -226,32 +227,32 @@ class MainActivity : Activity() {
             }
         }
 
-        // FUSED_LOCATION_RESULT_ACCESSED uses Google's independent Fused current-location API.
+        // FUSED_LOCATION_RESULT_ACCESSED uses Google's independent Fused update API.
         if ("fused" in selectedCheckpoints) {
-            val cancellation = CancellationTokenSource()
-            fusedCancellation = cancellation
-            val request = CurrentLocationRequest.Builder()
-                .setPriority(Priority.PRIORITY_HIGH_ACCURACY)
-                .setDurationMillis(15_000)
+            val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1_000L)
+                .setMinUpdateIntervalMillis(500L)
                 .build()
+            val callback = object : LocationCallback() {
+                override fun onLocationResult(result: LocationResult) {
+                    if (id != runId) return
+                    val location = result.lastLocation ?: return
+                    fusedObserved = true
+                    fusedDetails = "Fused update result:\n${formatLocation(location)}" + responseTiming()
+                    renderResults()
+                    refreshCheckpoints()
+                }
+            }
+            fusedUpdateCallback = callback
             try {
                 LocationServices.getFusedLocationProviderClient(this)
-                    .getCurrentLocation(request, cancellation.token)
-                    .addOnSuccessListener { location ->
-                        if (id != runId) return@addOnSuccessListener
-                        fusedObserved = true
-                        fusedDetails = if (location == null) "Fused API returned no location."
-                        else "Fused API result:\n${formatLocation(location)}" + responseTiming()
-                        renderResults()
-                        refreshCheckpoints()
-                    }
+                    .requestLocationUpdates(request, callback, Looper.getMainLooper())
                     .addOnFailureListener { error ->
                         if (id != runId) return@addOnFailureListener
-                        fusedDetails = "Fused request failed: ${error.javaClass.simpleName}: ${error.message}" + responseTiming()
+                        fusedDetails = "Fused update request failed: ${error.javaClass.simpleName}: ${error.message}" + responseTiming()
                         renderResults()
                     }
             } catch (error: Exception) {
-                fusedDetails = "Could not start Fused request: ${error.javaClass.simpleName}: ${error.message}"
+                fusedDetails = "Could not start Fused update request: ${error.javaClass.simpleName}: ${error.message}"
                 renderResults()
             }
         }
@@ -299,7 +300,7 @@ class MainActivity : Activity() {
         val sections = mutableListOf<String>()
         if ("consumer" in selectedCheckpoints) sections += "GET_CURRENT_LOCATION_CONSUMER (Android getCurrentLocation)\n$consumerDetails"
         if ("framework" in selectedCheckpoints) sections += "APP_FRAMEWORK_CALLBACK (Android requestLocationUpdates)\n$frameworkDetails"
-        if ("fused" in selectedCheckpoints) sections += "FUSED_LOCATION_RESULT_ACCESSED (Google Fused getCurrentLocation)\n$fusedDetails"
+        if ("fused" in selectedCheckpoints) sections += "FUSED_LOCATION_RESULT_ACCESSED (Google Fused requestLocationUpdates)\n$fusedDetails"
         if ("system" in selectedCheckpoints) sections += "SYSTEM_SERVER_TRANSPORT (Android service request route)\n$systemDetails"
         results.text = sections.joinToString("\n\n")
     }
@@ -312,7 +313,7 @@ class MainActivity : Activity() {
         val status = mapOf(
             "consumer" to if (consumerObserved) "Android getCurrentLocation result received." else consumerDetails,
             "framework" to if (frameworkObserved) "Android LocationManager update callback received." else frameworkDetails,
-            "fused" to if (fusedObserved) "Google Fused getCurrentLocation result received." else fusedDetails,
+            "fused" to if (fusedObserved) "Google Fused location update received." else fusedDetails,
             "system" to if (frameworkObserved) "Android LocationManager service request returned a location; private system-server event is not directly observable." else systemDetails
         )
         checkpoints.text = checkpointOptions.filter { it.id in selectedCheckpoints }
@@ -325,8 +326,10 @@ class MainActivity : Activity() {
         nativeCancellations.clear()
         updateListeners.forEach { listener -> runCatching { locationManager.removeUpdates(listener) } }
         updateListeners.clear()
-        fusedCancellation?.cancel()
-        fusedCancellation = null
+        fusedUpdateCallback?.let { callback ->
+            runCatching { LocationServices.getFusedLocationProviderClient(this).removeLocationUpdates(callback) }
+        }
+        fusedUpdateCallback = null
     }
 
     private fun clearResults() {
