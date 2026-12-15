@@ -6,7 +6,6 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.content.pm.PackageManager
 import android.location.Location
-import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
@@ -18,9 +17,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.google.android.gms.location.CurrentLocationRequest
-import com.google.android.gms.location.LocationCallback
-import com.google.android.gms.location.LocationRequest
-import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
@@ -29,33 +25,36 @@ import java.util.Date
 import java.util.Locale
 
 class MainActivity : Activity() {
-    private lateinit var lm: LocationManager
+    private lateinit var locationManager: LocationManager
     private lateinit var results: TextView
     private lateinit var checkpoints: TextView
-    private data class Option(val id: String, val title: String)
-    private val options = listOf(
-        Option("gps_current", "Android GPS — getCurrentLocation"),
-        Option("network_current", "Android Network — getCurrentLocation"),
-        Option("fused_current", "Google Fused — getCurrentLocation"),
-        Option("gps_updates", "Android GPS — requestLocationUpdates"),
-        Option("network_updates", "Android Network — requestLocationUpdates"),
-        Option("fused_updates", "Google Fused — requestLocationUpdates")
+
+    private data class Checkpoint(val id: String, val title: String)
+    private val checkpointOptions = listOf(
+        Checkpoint("consumer", "GET_CURRENT_LOCATION_CONSUMER"),
+        Checkpoint("framework", "APP_FRAMEWORK_CALLBACK"),
+        Checkpoint("fused", "FUSED_LOCATION_RESULT_ACCESSED"),
+        Checkpoint("system", "SYSTEM_SERVER_TRANSPORT")
     )
-    private val selected = linkedSetOf("gps_current", "network_current", "fused_current")
-    private val output = linkedMapOf<String, String>()
-    private val nativeCancels = mutableMapOf<String, CancellationSignal>()
-    private val nativeListeners = mutableMapOf<String, LocationListener>()
-    private val fusedCancels = mutableMapOf<String, CancellationTokenSource>()
-    private val fusedCallbacks = mutableMapOf<String, LocationCallback>()
+    private val selectedCheckpoints = linkedSetOf("consumer", "framework", "fused", "system")
+
     private val handler = Handler(Looper.getMainLooper())
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
-    private var run = 0
-    private var started = 0L
-    private var nativeCallbackSeen = false
+    private val formatter = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+    private val nativeCancellations = mutableListOf<CancellationSignal>()
+    private var fusedCancellation: CancellationTokenSource? = null
+    private var runId = 0
+    private var startedAt = 0L
+    private var nativeCallbacks = 0
+    private var nativeExpected = 0
+    private var nativeObserved = false
+    private var fusedResultObserved = false
+    private var androidDetails = "No test run yet."
+    private var fusedDetails = "No test run yet."
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        lm = getSystemService(LOCATION_SERVICE) as LocationManager
+        locationManager = getSystemService(LOCATION_SERVICE) as LocationManager
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 20, 24, 24)
@@ -63,19 +62,24 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this)
         scroll.addView(root)
         root.addView(label("Transport Source Tester", 24f, true))
-        root.addView(label("Choose one or more real Android location request methods.", 14f))
-        root.addView(button("Choose Location Transports") { chooseTransports() })
-        results = label("No test run yet.", 14f)
+        root.addView(label("Run one normal location test and choose which diagnostic checkpoints to observe.", 14f))
+        root.addView(actionButton("Choose Diagnostic Checkpoints") { chooseCheckpoints() })
+        root.addView(actionButton("Start Location Test") { requestAndStart() })
+        root.addView(label("Location results", 19f, true))
+        results = label("", 14f)
         root.addView(results)
-        root.addView(label("Diagnostic checkpoints", 19f, true))
+        root.addView(label("Selected diagnostic checkpoints", 19f, true))
         checkpoints = label("", 14f)
         root.addView(checkpoints)
         root.addView(label(
-            "These are internal observation points, not selectable transports. This app cannot inspect private Android system-server hooks. A successful location result does not prove those internal events occurred.",
+            "Important: the four selections are observation checkpoints, not separate location requests. " +
+                "This app can observe its own Android framework callback and Google Fused result. " +
+                "It cannot directly inspect private Android consumer internals or system-server transport events.",
             13f
         ))
-        root.addView(button("Clear Results") { clearResults() })
+        root.addView(actionButton("Clear Results") { clearResults() })
         setContentView(scroll)
+        renderResults()
         refreshCheckpoints()
     }
 
@@ -86,140 +90,117 @@ class MainActivity : Activity() {
         setPadding(0, 8, 0, 8)
     }
 
-    private fun button(value: String, action: () -> Unit) = Button(this).apply {
+    private fun actionButton(value: String, action: () -> Unit) = Button(this).apply {
         text = value
         isAllCaps = false
         setOnClickListener { action() }
     }
 
-    private fun chooseTransports() {
-        val labels = options.map { it.title }.toTypedArray()
-        val checked = BooleanArray(options.size) { options[it].id in selected }
+    private fun chooseCheckpoints() {
+        val labels = checkpointOptions.map { it.title }.toTypedArray()
+        val checked = BooleanArray(checkpointOptions.size) {
+            checkpointOptions[it].id in selectedCheckpoints
+        }
         AlertDialog.Builder(this)
-            .setTitle("Select location transports")
+            .setTitle("Select diagnostic checkpoints")
             .setMultiChoiceItems(labels, checked) { _, index, isChecked ->
-                if (isChecked) selected.add(options[index].id) else selected.remove(options[index].id)
+                val id = checkpointOptions[index].id
+                if (isChecked) selectedCheckpoints.add(id) else selectedCheckpoints.remove(id)
             }
-            .setPositiveButton("Start selected tests") { _, _ ->
-                if (selected.isEmpty()) {
-                    results.text = "Select at least one transport to start."
-                } else if (hasPermission()) {
-                    startTests()
-                } else {
-                    requestPermissions(arrayOf(
-                        Manifest.permission.ACCESS_FINE_LOCATION,
-                        Manifest.permission.ACCESS_COARSE_LOCATION
-                    ), 40)
+            .setPositiveButton("Save selection") { _, _ ->
+                refreshCheckpoints()
+                if (selectedCheckpoints.isEmpty()) {
+                    checkpoints.text = "No checkpoints selected. Choose at least one to display observations."
                 }
             }
             .setNeutralButton("Select all") { _, _ ->
-                selected.clear()
-                selected.addAll(options.map { it.id })
-                chooseTransports()
+                selectedCheckpoints.clear()
+                selectedCheckpoints.addAll(checkpointOptions.map { it.id })
+                refreshCheckpoints()
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
-    private fun hasPermission() =
+    private fun hasLocationPermission() =
         checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
             checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
+    private fun requestAndStart() {
+        if (hasLocationPermission()) {
+            startNormalLocationTest()
+        } else {
+            requestPermissions(
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
+                40
+            )
+        }
+    }
+
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, grants: IntArray) {
         super.onRequestPermissionsResult(code, permissions, grants)
-        if (code == 40) results.text =
-            if (grants.any { it == PackageManager.PERMISSION_GRANTED })
-                "Permission granted. Tap Choose Location Transports and start the tests again."
-            else "Location permission denied. Allow location access in Android settings."
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun startTests() {
-        cancelAll()
-        val id = ++run
-        started = System.currentTimeMillis()
-        nativeCallbackSeen = false
-        output.clear()
-        options.filter { it.id in selected }.forEach { output[it.id] = "Waiting for result…" }
-        render()
-        options.filter { it.id in selected }.forEach { option ->
-            when (option.id) {
-                "gps_current" -> currentLocation(id, option, LocationManager.GPS_PROVIDER)
-                "network_current" -> currentLocation(id, option, LocationManager.NETWORK_PROVIDER)
-                "fused_current" -> fusedCurrent(id, option)
-                "gps_updates" -> locationUpdates(id, option, LocationManager.GPS_PROVIDER)
-                "network_updates" -> locationUpdates(id, option, LocationManager.NETWORK_PROVIDER)
-                "fused_updates" -> fusedUpdates(id, option)
+        if (code == 40) {
+            if (grants.any { it == PackageManager.PERMISSION_GRANTED }) {
+                startNormalLocationTest()
+            } else {
+                androidDetails = "Location permission denied. Allow location access in Android settings."
+                fusedDetails = "Not started because location permission was denied."
+                renderResults()
             }
         }
-        handler.postDelayed({ timeout(id) }, 18_000)
     }
 
-    private fun providerEnabled(provider: String) =
-        runCatching { lm.isProviderEnabled(provider) }.getOrDefault(false)
-
     @SuppressLint("MissingPermission")
-    private fun currentLocation(id: Int, option: Option, provider: String) {
+    private fun startNormalLocationTest() {
+        cancelOutstanding()
+        val id = ++runId
+        startedAt = System.currentTimeMillis()
+        nativeCallbacks = 0
+        nativeExpected = 0
+        nativeObserved = false
+        fusedResultObserved = false
+        androidDetails = "Checking enabled Android GPS and Network providers…"
+        fusedDetails = "Requesting current location from Google Fused…"
+        renderResults()
+        refreshCheckpoints()
+
+        val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+            .filter { runCatching { locationManager.isProviderEnabled(it) }.getOrDefault(false) }
+
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            complete(id, option, "Unavailable: this method requires Android 11 or newer.")
-            return
-        }
-        if (!providerEnabled(provider)) {
-            complete(id, option, "Unavailable: " + provider + " provider is disabled.")
-            return
-        }
-        val signal = CancellationSignal()
-        nativeCancels[option.id] = signal
-        try {
-            lm.getCurrentLocation(provider, signal, mainExecutor) { location ->
-                if (id != run) return@getCurrentLocation
-                nativeCancels.remove(option.id)
-                nativeCallbackSeen = true
-                complete(id, option, location?.let { formatLocation(it) } ?: "Callback received, but no location was returned.")
-                refreshCheckpoints()
+            androidDetails = "Unavailable: LocationManager.getCurrentLocation requires Android 11 or newer."
+        } else if (providers.isEmpty()) {
+            androidDetails = "No enabled GPS or Network provider. Check Android Location settings."
+        } else {
+            nativeExpected = providers.size
+            androidDetails = "Requesting from: ${providers.joinToString()}…"
+            providers.forEach { provider ->
+                val cancellation = CancellationSignal()
+                nativeCancellations.add(cancellation)
+                try {
+                    locationManager.getCurrentLocation(provider, cancellation, mainExecutor) { location ->
+                        if (id != runId) return@getCurrentLocation
+                        nativeCallbacks++
+                        nativeObserved = true
+                        val detail = if (location == null) {
+                            "$provider callback received, but no location was returned."
+                        } else {
+                            "$provider result:\n${formatLocation(location)}"
+                        }
+                        androidDetails = detail + responseTiming()
+                        renderResults()
+                        refreshCheckpoints()
+                    }
+                } catch (error: Exception) {
+                    nativeCallbacks++
+                    androidDetails += "\n$provider request failed: ${error.javaClass.simpleName}: ${error.message}"
+                    renderResults()
+                }
             }
-        } catch (e: Exception) {
-            nativeCancels.remove(option.id)
-            complete(id, option, errorText("Request failed", e))
         }
-    }
 
-    @SuppressLint("MissingPermission")
-    private fun locationUpdates(id: Int, option: Option, provider: String) {
-        if (!providerEnabled(provider)) {
-            complete(id, option, "Unavailable: " + provider + " provider is disabled.")
-            return
-        }
-        val listener = object : LocationListener {
-            override fun onLocationChanged(location: Location) {
-                if (id != run) return
-                nativeCallbackSeen = true
-                nativeListeners.remove(option.id)
-                runCatching { lm.removeUpdates(this) }
-                complete(id, option, formatLocation(location))
-                refreshCheckpoints()
-            }
-
-            @Suppress("DEPRECATION")
-            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-
-            override fun onProviderEnabled(provider: String) {}
-
-            override fun onProviderDisabled(provider: String) {}
-        }
-        nativeListeners[option.id] = listener
-        try {
-            lm.requestLocationUpdates(provider, 0L, 0f, listener, Looper.getMainLooper())
-        } catch (e: Exception) {
-            nativeListeners.remove(option.id)
-            complete(id, option, errorText("Could not start updates", e))
-        }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun fusedCurrent(id: Int, option: Option) {
         val cancellation = CancellationTokenSource()
-        fusedCancels[option.id] = cancellation
+        fusedCancellation = cancellation
         val request = CurrentLocationRequest.Builder()
             .setPriority(Priority.PRIORITY_HIGH_ACCURACY)
             .setDurationMillis(15_000)
@@ -228,128 +209,110 @@ class MainActivity : Activity() {
             LocationServices.getFusedLocationProviderClient(this)
                 .getCurrentLocation(request, cancellation.token)
                 .addOnSuccessListener { location ->
-                    if (id != run) return@addOnSuccessListener
-                    fusedCancels.remove(option.id)
-                    complete(id, option, location?.let { formatLocation(it) } ?: "Fused API returned no location.")
+                    if (id != runId) return@addOnSuccessListener
+                    fusedResultObserved = true
+                    fusedDetails = if (location == null) {
+                        "Fused API result received, but no location was returned."
+                    } else {
+                        "Fused API result:\n${formatLocation(location)}"
+                    } + responseTiming()
+                    renderResults()
+                    refreshCheckpoints()
                 }
-                .addOnFailureListener { e ->
-                    if (id != run) return@addOnFailureListener
-                    fusedCancels.remove(option.id)
-                    complete(id, option, errorText("Fused request failed", e))
+                .addOnFailureListener { error ->
+                    if (id != runId) return@addOnFailureListener
+                    fusedDetails = "Fused request failed: ${error.javaClass.simpleName}: ${error.message}" + responseTiming()
+                    renderResults()
                 }
-        } catch (e: Exception) {
-            fusedCancels.remove(option.id)
-            complete(id, option, errorText("Could not start Fused request", e))
+        } catch (error: Exception) {
+            fusedDetails = "Could not start Fused request: ${error.javaClass.simpleName}: ${error.message}"
+            renderResults()
         }
-    }
 
-    @SuppressLint("MissingPermission")
-    private fun fusedUpdates(id: Int, option: Option) {
-        val callback = object : LocationCallback() {
-            override fun onLocationResult(result: LocationResult) {
-                if (id != run) return
-                fusedCallbacks.remove(option.id)
-                LocationServices.getFusedLocationProviderClient(this@MainActivity).removeLocationUpdates(this)
-                complete(id, option, result.lastLocation?.let { formatLocation(it) } ?: "Fused callback contained no location.")
+        handler.postDelayed({
+            if (id != runId) return@postDelayed
+            if (!nativeObserved && nativeExpected > 0) {
+                androidDetails = "Timed out: no Android LocationManager callback within 18 seconds."
             }
-        }
-        fusedCallbacks[option.id] = callback
-        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1_000L)
-            .setMinUpdateIntervalMillis(500L)
-            .build()
-        try {
-            LocationServices.getFusedLocationProviderClient(this)
-                .requestLocationUpdates(request, callback, Looper.getMainLooper())
-                .addOnFailureListener { e ->
-                    if (id != run) return@addOnFailureListener
-                    fusedCallbacks.remove(option.id)
-                    complete(id, option, errorText("Fused updates failed", e))
-                }
-        } catch (e: Exception) {
-            fusedCallbacks.remove(option.id)
-            complete(id, option, errorText("Could not start Fused updates", e))
-        }
+            if (!fusedResultObserved && fusedDetails.startsWith("Requesting")) {
+                fusedDetails = "Timed out: no Fused result within 18 seconds."
+            }
+            renderResults()
+            refreshCheckpoints()
+            cancelOutstanding()
+        }, 18_000)
     }
 
-    private fun complete(id: Int, option: Option, detail: String) {
-        if (id != run) return
-        val elapsed = System.currentTimeMillis() - started
-        output[option.id] = detail + "\nResponse time: " + elapsed + " ms\nCallback time: " + now()
-        render()
-        if (output.values.none { it == "Waiting for result…" }) handler.removeCallbacksAndMessages(null)
-    }
-
-    private fun timeout(id: Int) {
-        if (id != run) return
-        output.replaceAll { _, value ->
-            if (value == "Waiting for result…") "Timed out: no location callback within 18 seconds." else value
-        }
-        render()
-        stopOutstanding()
-    }
-
-    private fun render() {
-        results.text = options.filter { it.id in output }.joinToString("\n\n") {
-            it.title + "\n" + output[it.id]
-        }.ifBlank { "No test run yet." }
-    }
+    private fun responseTiming() =
+        "\nResponse time: ${System.currentTimeMillis() - startedAt} ms\nCallback time: ${now()}"
 
     private fun formatLocation(location: Location): String {
-        val accuracy = if (location.hasAccuracy()) location.accuracy.toString() + " m" else "not supplied"
-        val altitude = if (location.hasAltitude()) location.altitude.toString() + " m" else "not supplied"
-        val speed = if (location.hasSpeed()) location.speed.toString() + " m/s" else "not supplied"
-        val bearing = if (location.hasBearing()) location.bearing.toString() + "°" else "not supplied"
-        return "Provider: " + (location.provider ?: "not supplied") +
-            "\nLatitude: " + location.latitude + "\nLongitude: " + location.longitude +
-            "\nAccuracy: " + accuracy + "\nAltitude: " + altitude +
-            "\nSpeed: " + speed + "\nBearing: " + bearing +
-            "\nLocation timestamp: " + dateFormat.format(Date(location.time)) +
-            "\nElapsed realtime: " + location.elapsedRealtimeNanos + " ns"
+        val accuracy = if (location.hasAccuracy()) "${location.accuracy} m" else "not supplied"
+        val altitude = if (location.hasAltitude()) "${location.altitude} m" else "not supplied"
+        val speed = if (location.hasSpeed()) "${location.speed} m/s" else "not supplied"
+        val bearing = if (location.hasBearing()) "${location.bearing}°" else "not supplied"
+        return "Provider: ${location.provider ?: "not supplied"}\n" +
+            "Latitude: ${location.latitude}\nLongitude: ${location.longitude}\n" +
+            "Accuracy: $accuracy\nAltitude: $altitude\nSpeed: $speed\nBearing: $bearing\n" +
+            "Location timestamp: ${formatter.format(Date(location.time))}\n" +
+            "Elapsed realtime: ${location.elapsedRealtimeNanos} ns"
     }
 
-    private fun errorText(prefix: String, e: Exception) =
-        prefix + ": " + e.javaClass.simpleName + ": " + (e.message ?: "no additional details")
+    private fun now() = formatter.format(Date())
 
-    private fun now() = dateFormat.format(Date())
+    private fun renderResults() {
+        results.text = "Android LocationManager (GPS + Network)\n$androidDetails\n\n" +
+            "Google Fused Location\n$fusedDetails"
+    }
 
     private fun refreshCheckpoints() {
-        checkpoints.text =
-            "1. GET_CURRENT_LOCATION_CONSUMER\nUnavailable — private Android implementation event; not instrumented here.\n\n" +
-            "2. APP_FRAMEWORK_CALLBACK\n" +
-            (if (nativeCallbackSeen) "Observed — this app received a LocationManager callback." else "Not observed — no LocationManager callback recorded yet.") +
-            "\n\n3. FUSED_LOCATION_RESULT_ACCESSED\nFused API results appear above when selected; this does not inspect KHPAL's internal hook.\n\n" +
-            "4. SYSTEM_SERVER_TRANSPORT\nUnavailable — private system-server event; not instrumented here."
-    }
-
-    private fun stopOutstanding() {
-        nativeCancels.values.forEach { runCatching { it.cancel() } }
-        nativeCancels.clear()
-        nativeListeners.values.forEach { runCatching { lm.removeUpdates(it) } }
-        nativeListeners.clear()
-        fusedCancels.values.forEach { runCatching { it.cancel() } }
-        fusedCancels.clear()
-        fusedCallbacks.values.forEach {
-            runCatching { LocationServices.getFusedLocationProviderClient(this).removeLocationUpdates(it) }
+        if (selectedCheckpoints.isEmpty()) {
+            checkpoints.text = "No diagnostic checkpoints selected."
+            return
         }
-        fusedCallbacks.clear()
+        val status = mapOf(
+            "consumer" to "Unavailable — private Android implementation event; this app cannot inspect it.",
+            "framework" to if (nativeObserved) {
+                "Observed — this app received a LocationManager callback."
+            } else {
+                "Not observed yet — waiting for this app's LocationManager callback."
+            },
+            "fused" to if (fusedResultObserved) {
+                "Observed — this app received the Google Fused API result. This does not inspect KHPAL's internal hook."
+            } else {
+                "Not observed yet — waiting for this app's Fused API result."
+            },
+            "system" to "Unavailable — private Android system-server event; this app cannot inspect it."
+        )
+        checkpoints.text = checkpointOptions
+            .filter { it.id in selectedCheckpoints }
+            .joinToString("\n\n") { "${it.title}\n${status.getValue(it.id)}" }
     }
 
-    private fun cancelAll() {
-        run++
+    private fun cancelOutstanding() {
         handler.removeCallbacksAndMessages(null)
-        stopOutstanding()
+        nativeCancellations.forEach { runCatching { it.cancel() } }
+        nativeCancellations.clear()
+        fusedCancellation?.cancel()
+        fusedCancellation = null
     }
 
     private fun clearResults() {
-        cancelAll()
-        output.clear()
-        nativeCallbackSeen = false
-        results.text = "No test run yet."
+        runId++
+        cancelOutstanding()
+        nativeObserved = false
+        fusedResultObserved = false
+        nativeExpected = 0
+        nativeCallbacks = 0
+        androidDetails = "No test run yet."
+        fusedDetails = "No test run yet."
+        renderResults()
         refreshCheckpoints()
     }
 
     override fun onDestroy() {
-        cancelAll()
+        runId++
+        cancelOutstanding()
         super.onDestroy()
     }
 }
