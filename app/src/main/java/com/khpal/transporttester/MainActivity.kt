@@ -199,6 +199,13 @@ class MainActivity : Activity() {
                 complete(id, option, formatLocation(location))
                 refreshCheckpoints()
             }
+
+            @Suppress("DEPRECATION")
+            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+
+            override fun onProviderEnabled(provider: String) {}
+
+            override fun onProviderDisabled(provider: String) {}
         }
         nativeListeners[option.id] = listener
         try {
